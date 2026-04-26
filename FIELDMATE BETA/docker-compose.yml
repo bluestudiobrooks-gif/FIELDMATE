@@ -1,0 +1,127 @@
+# ============================================================
+# FIELDMATE BETA 1 — Docker Compose (Staging on 192.168.18.100)
+# Stack: Postgres · Redis · Node API · Next.js Web · Caddy (HTTPS)
+# ============================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fieldmate-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fieldmate_beta
+      POSTGRES_USER: fieldmate_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fieldmate_dev_2026}
+    volumes:
+      - fieldmate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fieldmate_app -d fieldmate_beta"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fieldmate
+
+  redis:
+    image: redis:7-alpine
+    container_name: fieldmate-redis
+    restart: unless-stopped
+    volumes:
+      - fieldmate_redis:/data
+    networks:
+      - fieldmate
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fieldmate-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 4100
+      DATABASE_URL: postgresql://fieldmate_app:${POSTGRES_PASSWORD:-fieldmate_dev_2026}@postgres:5432/fieldmate_beta
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET}
+      PUBLIC_BASE_URL: https://fieldmate.bluestudiolab.com
+      ALLOWED_ORIGINS: https://fieldmate.bluestudiolab.com
+      # Match the path expected by nas.storage.service.ts.
+      NAS_MOUNT_PATH: /mnt/nas/FieldMate BETA
+    volumes:
+      # Bind-mount the host NAS into the container at the same logical path.
+      # Adjust the LEFT side if your host mount differs.
+      - "/mnt/nas/FieldMate BETA:/mnt/nas/FieldMate BETA"
+    expose:
+      - "4100"
+    networks:
+      - fieldmate
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: https://fieldmate.bluestudiolab.com/api/v1
+        NEXT_PUBLIC_WS_URL: wss://fieldmate.bluestudiolab.com
+    container_name: fieldmate-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # Browser hits the public HTTPS hostname (Caddy terminates TLS).
+      NEXT_PUBLIC_API_URL: https://fieldmate.bluestudiolab.com/api/v1
+      NEXT_PUBLIC_WS_URL:  wss://fieldmate.bluestudiolab.com
+      PUBLIC_BASE_URL:     https://fieldmate.bluestudiolab.com
+    expose:
+      - "3000"
+    networks:
+      - fieldmate
+
+  caddy:
+    image: caddy:alpine
+    container_name: fieldmate-caddy
+    restart: unless-stopped
+    depends_on:
+      - api
+      - web
+    # Zero Trust: NO host port binding. cloudflared reaches Caddy
+    # over the internal `fieldmate` docker network as `caddy:80`.
+    expose:
+      - "80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - fieldmate
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: fieldmate-cloudflared
+    restart: unless-stopped
+    depends_on:
+      - caddy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARED_TOKEN}
+    networks:
+      - fieldmate
+
+volumes:
+  fieldmate_pgdata:
+  fieldmate_redis:
+  caddy_data:
+  caddy_config:
+
+networks:
+  fieldmate:
+    driver: bridge

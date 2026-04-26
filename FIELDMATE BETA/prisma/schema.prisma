@@ -1,0 +1,589 @@
+// ============================================================
+// FIELDMATE BETA 1 — Prisma Schema
+// Multi-Tenant SaaS for Canadian Construction Companies
+// ============================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema", "postgresqlExtensions"]
+  binaryTargets   = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [uuid_ossp(map: "uuid-ossp")]
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum SystemRole {
+  SUPER_ADMIN
+  OWNER
+  ADMIN
+  SITE_ADMIN
+  EMPLOYEE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  PAUSED
+}
+
+enum PayrollStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  DISPUTED
+  PROCESSED
+  VOIDED
+}
+
+enum CheckEventType {
+  CHECK_IN
+  CHECK_OUT
+}
+
+enum CheckValidation {
+  GPS_VALID
+  GPS_INVALID
+  MANUAL_OVERRIDE
+}
+
+enum DisputeStatus {
+  OPEN
+  RESOLVED_ACCEPTED
+  RESOLVED_REJECTED
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+}
+
+enum Province {
+  AB
+  BC
+  MB
+  NB
+  NL
+  NS
+  NT
+  NU
+  ON
+  PE
+  QC
+  SK
+  YT
+}
+
+// ============================================================
+// PLATFORM LEVEL — Super Admin Domain
+// ============================================================
+
+/// Platform-level user accounts (Super Admins only)
+model PlatformUser {
+  id        String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  email     String   @unique
+  password  String
+  name      String
+  role      SystemRole @default(SUPER_ADMIN)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Audit logs created by this admin
+  supportTickets SupportLog[]
+
+  @@map("platform_users")
+}
+
+/// Stripe-related config controlled by Super Admin
+model PlatformConfig {
+  id                  String  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  stripePublicKey     String? @map("stripe_public_key")
+  showPricing         Boolean @default(true) @map("show_pricing")
+  defaultTrialDays    Int     @default(14) @map("default_trial_days")
+  maintenanceMode     Boolean @default(false) @map("maintenance_mode")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("platform_config")
+}
+
+// ============================================================
+// TENANT LEVEL — Owner Domain (RLS-enforced)
+// ============================================================
+
+/// Owner = Tenant. Each owner is a construction company client.
+model Owner {
+  id                  String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyName         String   @map("company_name")
+  email               String   @unique
+  phone               String?
+  province            Province @default(ON)
+  address             String?
+  logoUrl             String?  @map("logo_url")
+
+  // Stripe Billing
+  stripeCustomerId    String?  @unique @map("stripe_customer_id")
+  stripeSubscriptionId String? @unique @map("stripe_subscription_id")
+  subscriptionStatus  SubscriptionStatus @default(TRIALING) @map("subscription_status")
+  subscriptionPlanId  String?  @map("subscription_plan_id")
+  trialEndsAt         DateTime? @map("trial_ends_at")
+
+  // Limits
+  maxAdmins           Int      @default(2) @map("max_admins")
+  maxSiteAdmins       Int      @default(2) @map("max_site_admins")
+  maxEmployees        Int      @default(10) @map("max_employees")
+  storageQuotaGb      Int      @default(25) @map("storage_quota_gb")
+  storageUsedBytes    BigInt   @default(0) @map("storage_used_bytes")
+
+  // Feature toggles
+  showEmployeeEarnings Boolean @default(false) @map("show_employee_earnings")
+
+  isActive            Boolean  @default(true) @map("is_active")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  users               User[]
+  projects            Project[]
+  payrollRuns         PayrollRun[]
+  documents           Document[]
+  liveSiteVideos      LiveSiteVideo[]
+  supportLogs         SupportLog[]
+  invoices            StripeInvoiceRecord[]
+
+  @@map("owners")
+}
+
+/// Users within a tenant (Admin, Site Admin, Employee)
+model User {
+  id                  String     @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId             String     @map("owner_id") @db.Uuid
+  employeeId          String     @unique @map("employee_id") // Business-facing ID for audit
+  email               String     @unique
+  password            String
+  firstName           String     @map("first_name")
+  lastName            String     @map("last_name")
+  role                SystemRole @default(EMPLOYEE)
+  phone               String?
+  province            Province   @default(ON)
+
+  // Employment details
+  hourlyRate          Decimal?   @map("hourly_rate") @db.Decimal(10, 2)
+  overtimeMultiplier  Decimal    @default(1.5) @map("overtime_multiplier") @db.Decimal(3, 2)
+  sinEncrypted        String?    @map("sin_encrypted") // Social Insurance Number (encrypted)
+  dateOfBirth         DateTime?  @map("date_of_birth") @db.Date
+  hireDate            DateTime?  @map("hire_date") @db.Date
+  terminationDate     DateTime?  @map("termination_date") @db.Date
+
+  // Emergency contact
+  emergencyName       String?    @map("emergency_name")
+  emergencyPhone      String?    @map("emergency_phone")
+  emergencyRelation   String?    @map("emergency_relation")
+
+  // Payment info
+  paymentMethod       String?    @map("payment_method") // direct_deposit, cheque
+  bankInstitution     String?    @map("bank_institution")
+  bankTransit         String?    @map("bank_transit")
+  bankAccount         String?    @map("bank_account")
+
+  // Invitation
+  invitationToken     String?    @unique @map("invitation_token")
+  invitationExpiresAt DateTime?  @map("invitation_expires_at")
+
+  isActive            Boolean    @default(true) @map("is_active")
+  createdAt           DateTime   @default(now()) @map("created_at")
+  updatedAt           DateTime   @updatedAt @map("updated_at")
+
+  // Relations
+  owner               Owner      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  checkEvents         CheckEvent[]
+  projectAssignments  ProjectAssignment[]
+  payrollEntries      PayrollEntry[]
+  disputes            PayrollDispute[]
+  certifications      Certification[]
+  documents           Document[] @relation("UploadedByUser")
+  auditLogs           AuditLog[]
+
+  @@index([ownerId])
+  @@index([employeeId])
+  @@map("users")
+}
+
+// ============================================================
+// PROJECTS & GEOFENCING
+// ============================================================
+
+/// Construction project / job site
+model Project {
+  id                String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId           String   @map("owner_id") @db.Uuid
+  name              String
+  code              String   // Short project code (e.g., "LOR-2026")
+  description       String?
+  address           String?
+  province          Province @default(ON)
+
+  // Geo Point — center of the geofence
+  geoLat            Decimal  @map("geo_lat") @db.Decimal(10, 7)
+  geoLng            Decimal  @map("geo_lng") @db.Decimal(10, 7)
+  geoRadiusMeters   Int      @default(150) @map("geo_radius_meters")
+
+  // Budget
+  budgetTotal       Decimal? @map("budget_total") @db.Decimal(14, 2)
+  budgetSpent       Decimal  @default(0) @map("budget_spent") @db.Decimal(14, 2)
+
+  startDate         DateTime? @map("start_date") @db.Date
+  endDate           DateTime? @map("end_date") @db.Date
+  isActive          Boolean  @default(true) @map("is_active")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  owner             Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  assignments       ProjectAssignment[]
+  checkEvents       CheckEvent[]
+  expenses          Expense[]
+  liveSiteVideos    LiveSiteVideo[]
+  sitePlans         Document[] @relation("ProjectDocuments")
+
+  @@unique([ownerId, code])
+  @@index([ownerId])
+  @@map("projects")
+}
+
+/// Many-to-many: which employees are assigned to which projects
+model ProjectAssignment {
+  id          String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  projectId   String   @map("project_id") @db.Uuid
+  assignedAt  DateTime @default(now()) @map("assigned_at")
+  removedAt   DateTime? @map("removed_at")
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, projectId])
+  @@map("project_assignments")
+}
+
+// ============================================================
+// TIMEKEEPING — Immutable Check-in/Check-out Ledger
+// ============================================================
+
+/// Immutable record of every check-in and check-out event
+model CheckEvent {
+  id              String          @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId          String          @map("user_id") @db.Uuid
+  projectId       String          @map("project_id") @db.Uuid
+  eventType       CheckEventType  @map("event_type")
+
+  // GPS data from the employee's device
+  deviceLat       Decimal         @map("device_lat") @db.Decimal(10, 7)
+  deviceLng       Decimal         @map("device_lng") @db.Decimal(10, 7)
+  distanceMeters  Decimal?        @map("distance_meters") @db.Decimal(10, 2)
+  validation      CheckValidation @default(GPS_VALID)
+
+  // Correction tracking
+  isCorrected     Boolean         @default(false) @map("is_corrected")
+  correctedBy     String?         @map("corrected_by") @db.Uuid
+  correctionNote  String?         @map("correction_note")
+  originalEventId String?         @map("original_event_id") @db.Uuid
+
+  timestamp       DateTime        @default(now())
+  createdAt       DateTime        @default(now()) @map("created_at")
+
+  // Relations
+  user            User            @relation(fields: [userId], references: [id])
+  project         Project         @relation(fields: [projectId], references: [id])
+
+  @@index([userId, timestamp])
+  @@index([projectId, timestamp])
+  @@index([userId, projectId, eventType, timestamp])
+  @@map("check_events")
+}
+
+// ============================================================
+// PAYROLL ENGINE
+// ============================================================
+
+/// A payroll run for a specific pay period
+model PayrollRun {
+  id              String        @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId         String        @map("owner_id") @db.Uuid
+  periodStart     DateTime      @map("period_start") @db.Date
+  periodEnd       DateTime      @map("period_end") @db.Date
+  status          PayrollStatus @default(DRAFT)
+
+  // Who generated and who approved
+  generatedBy     String?       @map("generated_by") @db.Uuid
+  approvedBy      String?       @map("approved_by") @db.Uuid
+  approvedAt      DateTime?     @map("approved_at")
+
+  // 3-day dispute window
+  disputeDeadline DateTime?     @map("dispute_deadline")
+  processedAt     DateTime?     @map("processed_at")
+
+  // Totals
+  totalGross      Decimal       @default(0) @map("total_gross") @db.Decimal(14, 2)
+  totalDeductions Decimal       @default(0) @map("total_deductions") @db.Decimal(14, 2)
+  totalNet        Decimal       @default(0) @map("total_net") @db.Decimal(14, 2)
+
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  owner           Owner         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  entries         PayrollEntry[]
+  disputes        PayrollDispute[]
+
+  @@index([ownerId, periodStart])
+  @@map("payroll_runs")
+}
+
+/// Individual employee payroll entry within a run
+model PayrollEntry {
+  id                String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  payrollRunId      String   @map("payroll_run_id") @db.Uuid
+  userId            String   @map("user_id") @db.Uuid
+
+  // Hours
+  regularHours      Decimal  @default(0) @map("regular_hours") @db.Decimal(6, 2)
+  overtimeHours     Decimal  @default(0) @map("overtime_hours") @db.Decimal(6, 2)
+  totalHours        Decimal  @default(0) @map("total_hours") @db.Decimal(6, 2)
+
+  // Pay
+  hourlyRate        Decimal  @map("hourly_rate") @db.Decimal(10, 2)
+  overtimeRate      Decimal  @map("overtime_rate") @db.Decimal(10, 2)
+  grossPay          Decimal  @default(0) @map("gross_pay") @db.Decimal(14, 2)
+
+  // Canadian Deductions
+  cppContribution   Decimal  @default(0) @map("cpp_contribution") @db.Decimal(10, 2)
+  eiPremium         Decimal  @default(0) @map("ei_premium") @db.Decimal(10, 2)
+  federalTax        Decimal  @default(0) @map("federal_tax") @db.Decimal(10, 2)
+  provincialTax     Decimal  @default(0) @map("provincial_tax") @db.Decimal(10, 2)
+  otherDeductions   Decimal  @default(0) @map("other_deductions") @db.Decimal(10, 2)
+
+  totalDeductions   Decimal  @default(0) @map("total_deductions") @db.Decimal(14, 2)
+  netPay            Decimal  @default(0) @map("net_pay") @db.Decimal(14, 2)
+
+  // Breakdown stored as JSON for audit trail
+  deductionDetails  Json?    @map("deduction_details")
+
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  // Relations
+  payrollRun        PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  user              User       @relation(fields: [userId], references: [id])
+
+  @@unique([payrollRunId, userId])
+  @@index([userId])
+  @@map("payroll_entries")
+}
+
+/// Employee disputes on approved payroll
+model PayrollDispute {
+  id            String        @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  payrollRunId  String        @map("payroll_run_id") @db.Uuid
+  userId        String        @map("user_id") @db.Uuid
+  reason        String
+  status        DisputeStatus @default(OPEN)
+  resolvedBy    String?       @map("resolved_by") @db.Uuid
+  resolvedNote  String?       @map("resolved_note")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  resolvedAt    DateTime?     @map("resolved_at")
+
+  payrollRun    PayrollRun    @relation(fields: [payrollRunId], references: [id])
+  user          User          @relation(fields: [userId], references: [id])
+
+  @@map("payroll_disputes")
+}
+
+// ============================================================
+// DOCUMENTS, CERTIFICATIONS & EXPENSES
+// ============================================================
+
+/// Canadian trade certifications / "tickets"
+model Certification {
+  id            String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  name          String    // e.g., "Red Seal Electrician"
+  issuingBody   String?   @map("issuing_body")
+  certNumber    String?   @map("cert_number")
+  issuedDate    DateTime? @map("issued_date") @db.Date
+  expiryDate    DateTime? @map("expiry_date") @db.Date
+  fileUrl       String?   @map("file_url")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("certifications")
+}
+
+/// General documents — shared folder, site plans, manuals
+model Document {
+  id            String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId       String   @map("owner_id") @db.Uuid
+  projectId     String?  @map("project_id") @db.Uuid
+  uploadedById  String   @map("uploaded_by_id") @db.Uuid
+  category      String   // "manual", "plan", "shared", "receipt"
+  fileName      String   @map("file_name")
+  fileUrl       String   @map("file_url")
+  fileSizeBytes BigInt   @map("file_size_bytes")
+  mimeType      String?  @map("mime_type")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  owner         Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  project       Project? @relation("ProjectDocuments", fields: [projectId], references: [id])
+  uploadedBy    User     @relation("UploadedByUser", fields: [uploadedById], references: [id])
+
+  @@index([ownerId, category])
+  @@map("documents")
+}
+
+/// Tax-deductible expense receipts
+model Expense {
+  id            String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  projectId     String   @map("project_id") @db.Uuid
+  uploadedById  String   @map("uploaded_by_id") @db.Uuid
+  vendor        String?
+  description   String?
+  amount        Decimal  @db.Decimal(12, 2)
+  taxAmount     Decimal? @map("tax_amount") @db.Decimal(10, 2)
+  receiptUrl    String?  @map("receipt_url")
+  expenseDate   DateTime @map("expense_date") @db.Date
+  isDeductible  Boolean  @default(true) @map("is_deductible")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@map("expenses")
+}
+
+// ============================================================
+// LIVE SITE TV
+// ============================================================
+
+/// Progress videos for Live Site TV display
+model LiveSiteVideo {
+  id            String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId       String   @map("owner_id") @db.Uuid
+  projectId     String   @map("project_id") @db.Uuid
+  title         String?
+  videoUrl      String   @map("video_url")
+  thumbnailUrl  String?  @map("thumbnail_url")
+  fileSizeBytes BigInt   @map("file_size_bytes")
+  durationSecs  Int?     @map("duration_secs")
+  isActive      Boolean  @default(true) @map("is_active")
+  sortOrder     Int      @default(0) @map("sort_order")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  owner         Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, projectId])
+  @@map("live_site_videos")
+}
+
+// ============================================================
+// STRIPE BILLING RECORDS
+// ============================================================
+
+/// Mirror of Stripe invoices for local querying
+model StripeInvoiceRecord {
+  id                String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId           String   @map("owner_id") @db.Uuid
+  stripeInvoiceId   String   @unique @map("stripe_invoice_id")
+  amountDue         Int      @map("amount_due") // cents
+  amountPaid        Int      @map("amount_paid") // cents
+  currency          String   @default("cad")
+  status            String   // "paid", "open", "void", etc.
+  invoiceUrl        String?  @map("invoice_url")
+  periodStart       DateTime @map("period_start")
+  periodEnd         DateTime @map("period_end")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  owner             Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@map("stripe_invoice_records")
+}
+
+// ============================================================
+// AUDIT & SUPPORT
+// ============================================================
+
+/// Immutable audit log for all system actions
+model AuditLog {
+  id          String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId      String?  @map("user_id") @db.Uuid
+  employeeId  String   @map("employee_id") // Denormalized for fast audit queries
+  action      String   // "CHECK_IN", "PAYROLL_APPROVED", etc.
+  entityType  String   @map("entity_type") // "CheckEvent", "PayrollRun", etc.
+  entityId    String   @map("entity_id") @db.Uuid
+  metadata    Json?    // Additional context
+  ipAddress   String?  @map("ip_address")
+  userAgent   String?  @map("user_agent")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  user        User?    @relation(fields: [userId], references: [id])
+
+  @@index([employeeId, createdAt])
+  @@index([entityType, entityId])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+/// Super Admin support interaction log
+model SupportLog {
+  id            String       @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId       String       @map("owner_id") @db.Uuid
+  adminId       String       @map("admin_id") @db.Uuid
+  action        String
+  notes         String?
+  createdAt     DateTime     @default(now()) @map("created_at")
+
+  owner         Owner        @relation(fields: [ownerId], references: [id])
+  admin         PlatformUser @relation(fields: [adminId], references: [id])
+
+  @@index([ownerId])
+  @@map("support_logs")
+}
+
+// ============================================================
+// INVITATIONS & ONBOARDING
+// ============================================================
+
+/// Token-based invitations for Team Management
+model Invitation {
+  id          String           @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  email       String
+  role        SystemRole
+  tokenHash   String           @unique @map("token_hash")
+  status      InvitationStatus @default(PENDING)
+  expiresAt   DateTime         @map("expires_at")
+  
+  // Can be a PlatformUser (Super Admin) or a User (Owner, Admin, etc.)
+  invitedById String           @map("invited_by_id") @db.Uuid
+  
+  // Optional if inviting an Owner (they are the tenant), required otherwise
+  ownerId     String?          @map("owner_id") @db.Uuid
+
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  @@index([email])
+  @@index([tokenHash])
+  @@map("invitations")
+}

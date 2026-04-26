@@ -1,0 +1,55 @@
+# ============================================================
+# FIELDMATE BETA 1 — Caddy Reverse Proxy (Cloudflare-fronted)
+# Cloudflare Tunnel terminates TLS; Caddy listens HTTP-only
+# on :80 and routes by path to the API or the Next.js web app.
+# ============================================================
+
+{
+	admin off
+	# Disable automatic HTTPS — TLS happens at the Cloudflare edge
+	# and the cloudflared tunnel speaks plain HTTP back to Caddy.
+	auto_https off
+}
+
+:80 {
+	encode zstd gzip
+
+	# ── Backend API + WebSockets ───────────────────────────
+	@api {
+		path /api/* /socket.io/*
+	}
+	reverse_proxy @api api:4100 {
+		header_up Host {host}
+		header_up X-Real-IP {remote}
+		header_up X-Forwarded-For {remote}
+		header_up X-Forwarded-Proto {scheme}
+		# Long-lived connections for WS / Range video streams
+		transport http {
+			read_timeout  24h
+			write_timeout 24h
+		}
+	}
+
+	# ── Frontend (Next.js) ─────────────────────────────────
+	reverse_proxy web:3000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote}
+		header_up X-Forwarded-For {remote}
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	# Hardening (HSTS is set by Cloudflare; we keep the rest)
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options        "SAMEORIGIN"
+		Referrer-Policy        "strict-origin-when-cross-origin"
+		Permissions-Policy     "geolocation=(self), camera=(self), microphone=()"
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+		level  INFO
+	}
+}
